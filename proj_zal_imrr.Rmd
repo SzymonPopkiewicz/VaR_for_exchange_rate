@@ -1,0 +1,753 @@
+---
+title: "projekt_zaliczeniowy_ilosciowe_miary_ryzyka"
+author: '416623 - Popkiewicz Szymon'
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    #code_folding: hide
+    toc: true
+    toc_depth: 3
+    toc_float:
+      collapsed: yes
+      smooth_scroll: yes
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+library(lubridate)
+library(kableExtra)
+library(moments)
+library(grid)
+library(gridExtra)
+library(rugarch)
+library(openxlsx)
+library(data.table)
+library(distr)
+library(distrEx)
+```
+
+# Wstęp
+
+Danymi, na których praca będzie oparta to kurs PLN/USD (ile w dolarach warta jest jedna złotówka). 
+
+Zostały one pobrane ze strony `stooq.pl`. 
+
+Zakres czasowy rekordów to od 2007-01-02 do 2024-11-22 włącznie.
+
+Jako stopy zwrotu przyjmę stopy logarytmiczne.
+
+
+```{r echo=FALSE}
+plnusd_d <- read.csv("C:/Users/smpop/OneDrive/Pulpit/imrr/currencies/plnusd_d.csv")
+plnusd_d$Data<-ymd(plnusd_d$Data)
+plnusd_d <- plnusd_d[, c(1, 5), drop = FALSE]
+plnusd_d$logarytmiczne_stopy_zwrotu<-c(NA,diff(log(plnusd_d$Zamkniecie)))*100
+
+#ZA DOLARY KUPIŁ PLN-y
+```
+
+```{r message=FALSE, warning=FALSE,echo=FALSE}
+q1<-ggplot(plnusd_d,aes(Data,Zamkniecie))+
+  geom_line()+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(x="")+
+  theme_minimal()
+
+q2<-ggplot(plnusd_d,aes(Data,logarytmiczne_stopy_zwrotu))+
+  geom_line()+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(x="")+
+  theme_minimal()
+
+grid.arrange(q1,q2,nrow=2)
+```
+
+Statystyki opisowe obu szeregów:
+
+Zamknięcia:
+
+```{r echo=FALSE}
+summary(plnusd_d$Zamkniecie)
+```
+Stopy zwrotu:
+
+```{r echo=FALSE}
+summary(drop_na(plnusd_d)$logarytmiczne_stopy_zwrotu)
+```
+
+Większa interpretacja samych statystyk wydaje się być zbędna, ze względu na dużą zmianę kursu na przestrzeni tak długiego czasu.
+
+
+# Funkcje VaR oraz Es
+
+Na początku usystematyzuję w jaki sposób obliczę wszystkie potrzebne mi wartości oraz jak na przestrzeni czasu zmienia się ostateczna ramka danych.
+
+Po usunięciu pierwszego rekordu, dla którego brakuje stopy zwrotu, zaczynamy od:
+
+```{r}
+plnusd_d<-drop_na(plnusd_d)
+head(plnusd_d,5)
+```
+Do danych dodatkowo dodaję wiersz, by wszystkie VaR-y wyliczyć również dla ostatniego rekordu stopy zwrotu.
+
+```{r}
+plnusd_d<-rbind(plnusd_d,c(plnusd_d[nrow(plnusd_d),1]+1,rep(0,ncol(plnusd_d)-1)))
+tail(plnusd_d,2)
+```
+
+Wśród naszych metod znajdują się metoda oparta na garch(1,1), więc na podstawie zwrotów, przy pomocy pakietu `rugarch` wyliczę parametry modelu.
+
+```{r}
+spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = FALSE))
+fit <- ugarchfit(spec = spec, data = plnusd_d$logarytmiczne_stopy_zwrotu[-c(length(plnusd_d$logarytmiczne_stopy_zwrotu))])
+                                    #wykluczenie ostatniego pustego wiersza
+
+coef(fit)
+```
+
+Do danych dodaję wektory z obliczonymi zmiennościami.
+Funkcje obliczające obie miary zmienności przedstawiam poniżej.
+
+```{r}
+oblicz_garch<-function(omega,alfa,beta,m,wektor_stop_zwrotu){
+  result_vector<-c(sum(wektor_stop_zwrotu[1:m]^2)/m)
+  for(i in (m+2):length(wektor_stop_zwrotu)){
+    last_value<-result_vector[length(result_vector)]
+    new_value<-omega + alfa*(wektor_stop_zwrotu[i-1]^2)+beta*last_value
+    result_vector<-c(result_vector,new_value)
+  }
+  result_vector<-c(rep(NA,m),result_vector)
+  return(result_vector)
+}
+
+oblicz_ewma<-function(lambda,wektor_stop_zwrotu,m){
+  result_vector<-c(sum(wektor_stop_zwrotu[1:m]^2)/m)
+  for(i in (m+2):length(wektor_stop_zwrotu)){
+    last_value<-result_vector[length(result_vector)]
+    new_value<-lambda*last_value+(1-lambda)*(wektor_stop_zwrotu[i-1]^2)
+    result_vector<-c(result_vector,new_value)
+  }
+  result_vector<-c(rep(NA,15),result_vector)
+  return(result_vector)
+}
+```
+
+Jako, że oba wzory są 'rekurencyjne' i potrzebujemy wartości startowej, postanowiłem poświęcić pierwsze 15 rekordów i z nich policzyć zmienność na rekord nr 16.
+
+Odpowiadająca temu zabiegowi linijka to: `result_vector<-c(sum(wektor_stop_zwrotu[1:m]^2)/m)`
+
+
+Po implementacji:
+
+```{r}
+plnusd_d$garch11<-oblicz_garch(coef(fit)['omega'][[1]],coef(fit)['alpha1'][[1]],coef(fit)['beta1'][[1]],15,plnusd_d$logarytmiczne_stopy_zwrotu)
+plnusd_d$garch11<-sqrt(plnusd_d$garch11)
+plnusd_d$ewma<-sqrt(oblicz_ewma(0.94,plnusd_d$logarytmiczne_stopy_zwrotu,15))
+```
+ 
+Dane wyglądają następująco:
+
+```{r}
+head(plnusd_d,17)
+```
+Opuszczam puste rekordy, tym samym zostawiając dane na pierwszym rekordzie w dniu 2007-01-24.
+
+```{r}
+plnusd_d<-drop_na(plnusd_d)
+head(plnusd_d[c(1,2,nrow(plnusd_d)-1,nrow(plnusd_d)),])
+```
+
+# Funkcje VaR
+
+## VaR oraz ES historyczny
+
+```{r}
+policz_var<-function(wektor_stop_zwrotu){
+  var_container<-c()
+  for(i in 501:(length(wektor_stop_zwrotu))) #przechodzę przez cały data.frame
+    {
+    var_container<-c(var_container, quantile(-wektor_stop_zwrotu[(i-500):(i-1)], 0.99,na.rm=TRUE)[[1]])
+    }                   #dla pierwszej iteracji dostaniemy [(501-500):(501-1)] = [1:500]
+  return (var_container)
+}
+
+policz_es<-function(wektor_stop_zwrotu){
+  es_container<-c()
+  for(i in 501:(length(wektor_stop_zwrotu))){
+    kwantyl<-quantile(-wektor_stop_zwrotu[(i-500):(i-1)], 0.99,na.rm=TRUE)[[1]]
+    es_data<-(-wektor_stop_zwrotu[(i-500):(i-1)])
+    es_container<-c(es_container, mean(es_data[es_data>kwantyl],na.rm=TRUE)  )
+  }
+  return (es_container)
+}
+
+plnusd_d$var_500_dniowy<-c(rep(NA,500),policz_var(plnusd_d$logarytmiczne_stopy_zwrotu))
+
+plnusd_d$es_500_dniowy<-c(rep(NA,500),policz_es(plnusd_d$logarytmiczne_stopy_zwrotu))
+
+#tutaj bez większych komplikacji, funkcja quantile załatwia sprawę, zliczamy i dodajemy wartości
+```
+
+## VaR oraz ES historyczny z wagami
+
+Tutaj posłuże się pakietami `distr` oraz `distrEx`, które pozwalają nam na zbudowanie własnej dyskretnej funkcji prawdopobieństwa.
+
+Wyznaczam kolejne prawdopodobieństwa zgodnie ze wzorem z wykładu Pana Doktora.
+
+```{r message=FALSE, warning=FALSE}
+q<-0.995
+x<-1:500
+probs <- q^(length(x)-x)*(1-q)/(1-q^length(x))
+tail(probs)
+```
+Funkcja:
+
+```{r}
+policz_var_i_es_wagi<-function(wektor_stop_zwrotu){
+  var_container<-c()
+  es_container<-c()
+  for(i in 501:(length(wektor_stop_zwrotu))){
+    
+    wektor_razy_minus_jeden<-(-wektor_stop_zwrotu[(i-500):(i-1)]) #tworzę wektor strat
+    distribution<-DiscreteDistribution(wektor_razy_minus_jeden,prob = probs) #tworzę funckję prawdopodobieństwa
+    qwantyl<-distr::q(distribution)(0.99) #wyznaczam kwantyl 0.99
+    var_container<-c(var_container, qwantyl) 
+    #dodaję do wektora zapisującego VaR-y
+    indexes<-which(wektor_razy_minus_jeden>qwantyl) 
+    # wyznaczam indeksy rekordów przewyższających obliczony kwantyl
+    new_probs<-probs[indexes] #pobieram odpowiadające im prawdopodobieństwa
+    distribution3<-DiscreteDistribution(wektor_razy_minus_jeden[indexes],prob = new_probs/sum(new_probs)) 
+    #tworzę nową dystrybucję z wyznaczonych liczb
+    es_container<-c(es_container,E(distribution3)) 
+    #distr udostępnia funckcje E() zwracającą interesującą nas wartość oczekiwaną
+  }
+  return (list(var_container,es_container)) #zwracam listy VaR-ów oraz ES-ów
+}
+
+var_i_es<-policz_var_i_es_wagi(plnusd_d$logarytmiczne_stopy_zwrotu) #obliczam dane 
+
+#odpowiednio wypakowuję
+
+plnusd_d$var_wagi<-c(rep(NA,500),var_i_es[[1]]) 
+
+plnusd_d$es_wagi<-c(rep(NA,500),var_i_es[[2]])
+```
+
+## VaR oparty na zmienności (garch,ewma)
+
+```{r}
+policz_var_oraz_es_garch_ewma<-function(wektor_stop_zwrotu,wektor_zmiennosci){ 
+  var_container<-c()
+  es_container<-c()
+  for(i in 501:(length(wektor_stop_zwrotu))){
+    
+    sigma_N_plus_1 <-wektor_zmiennosci[i] #wartość zmienności przewidziana na dzień 'okno 500-dniowe + 1'
+    nowe_wartosci<-(-wektor_stop_zwrotu[(i-500):(i-1)])*sigma_N_plus_1/wektor_zmiennosci[(i-500):(i-1)] #oskalowanie stóp zwrotu o odpowiadające zmienności  
+    kwantyl<-quantile(nowe_wartosci, 0.99,na.rm=TRUE)[[1]]
+    var_container<-c(var_container, kwantyl)
+    es_container<-c(es_container, mean(nowe_wartosci[nowe_wartosci>kwantyl],na.rm=TRUE))
+    
+    }
+  return(list(var_container,es_container))
+}
+
+
+garch_var_es<-policz_var_oraz_es_garch_ewma(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$garch11)
+ewma_var_es<-policz_var_oraz_es_garch_ewma(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$ewma)
+
+plnusd_d$var_garch<-c(rep(NA,500),garch_var_es[[1]])
+plnusd_d$es_garch<-c(rep(NA,500),garch_var_es[[2]]) 
+
+plnusd_d$var_ewma<-c(rep(NA,500),ewma_var_es[[1]])
+plnusd_d$es_ewma<-c(rep(NA,500),ewma_var_es[[2]]) 
+```
+
+Ostatecznie wyliczone miary zaczynają się od dnia 2009-01-16:
+
+```{r}
+plnusd_d[498:505,c(1,6:ncol(plnusd_d))]
+```
+
+# Wizualizacje miar
+
+
+Kolorem niebieskim został oznaczony VaR, czerwonym ES, na czarno mamy rozkład strat (ujemne stopy zwrotu)
+
+```{r message=FALSE, warning=FALSE,echo=FALSE}
+data<-(plnusd_d)
+ggplot(data,aes(Data,var_500_dniowy))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_500_dniowy),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="metoda historyczna",x="",y="")+
+  ylim(c(-6,10))+
+  theme_minimal()
+
+ggplot(data,aes(Data,var_wagi))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_wagi),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  labs(title="metoda historyczna z wagami",x="",y="")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  theme_minimal()+
+  ylim(c(-6,10))
+
+ggplot(data,aes(Data,var_garch))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_garch),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="garch_scenario",x="",y="")+
+  theme_minimal()+
+  ylim(c(-6,10))
+
+ggplot(data,aes(Data,var_ewma))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_ewma),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="ewma_scenario",x="",y="")+
+  theme_minimal()+
+  ylim(c(-6,10))
+```
+
+```{r message=FALSE, warning=FALSE,echo=FALSE}
+p1<-ggplot(data,aes(Data,var_500_dniowy))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_500_dniowy),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  labs(title="metoda historyczna",x="",y="")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  theme(axis.text.x = element_text(angle = 80, hjust = 1))+
+  ylim(c(-5,10))
+
+p2<-ggplot(data,aes(Data,var_wagi))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_wagi),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  labs(title="metoda historyczna z wagami",x="",y="")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  theme(axis.text.x = element_text(angle = 80, hjust = 1))+
+  ylim(c(-5,10))
+
+p3<-ggplot(data,aes(Data,var_garch))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_garch),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="garch_scenario",x="",y="")+
+  theme(axis.text.x = element_text(angle = 80, hjust = 1))+
+  ylim(c(-5,10))
+
+p4<-ggplot(data,aes(Data,var_ewma))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,es_ewma),color="red")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="ewma_scenario",x="",y="")+
+  theme(axis.text.x = element_text(angle = 80, hjust = 1))+
+  ylim(c(-5,10))
+
+
+grid.arrange(p1,p2,p3,p4,ncol=2,top="Straty, Var oraz ES dla kursu PLN/USD")
+```
+
+Po kryzysie finansowym dolar na nowo umacniał się jako „bezpieczna przystań”, co spowodowało, że kurs PLN/USD spadł z około 0.5 w połowie 2008 roku do 0.25 na początku 2009 roku. W tym również okresie widać największe zwroty w naszej historii. 
+
+Kolejnym ważnym aspektem może być okres po 2009, zadłużenia w strefie euro, który powodował okresowe osłabienia PLN, gdyż inwestorzy obawiali się wpływu problemów strefy euro na region Europy Środkowo-Wschodniej.
+
+Po 2016 polska gospodarka nieco ruszyła, umacniając pozycję PLN.
+
+Oczywiście po 2020 mamy do czynienia z wybuchem pandemii. Mnóstwo osób zainwestowała w dolara (szukając bezpiecznej inwestycji), co spowodowało duży ruch na rynku finansowym. 
+
+Widzimy lekki wzrost odchylenia stóp w tym okresie, nie jest on jednak tak duży jak mogłoby się w ciemno wydawać. 
+
+Ostatnim wydarzeniem jest oczywiście wybuch wojny za wschodnią granicą. Polska waluta naturalnie mogła stracić na swojej wartości. Dodatkowo Fed rozpoczął podwyżkę stóp procentowych, co wzmocniło dolara.
+
+W kontekście wyznaczonych przez nas miar, widać że metody garch/ewma bardziej reagują na momentowe spadki/wzrosty zmienności. W okresach mniejszej zmienności wydają się lekko zaniżać wartości względem metod historycznych, natomiast w momentach dużej zmienności zawyżać. 
+
+# Funkcje testów wstecznych
+
+Oczywiście pominiemy dla testów metodę historyczną.
+
+Na początku dla ułatwienia sobie nieco pracy zliczę przekroczenia VaR.
+
+Poniżej przedstawiam kod który zliczy przekroczenia, dla podanego wektora VaR. 
+
+```{r}
+zlicz_przekroczenia<-function(wektor_stop_zwrotu,wektor_var){
+  przekroczenia<-c()
+  for(i in 501:(length(wektor_stop_zwrotu))){
+  przekroczenia<-c(przekroczenia,sum(-wektor_stop_zwrotu[(i-500):(i-1)]>wektor_var[i]))
+  }
+  return (c(rep(NA,500),przekroczenia))
+}
+
+plnusd_d$ilosc_przekroczen_wagi<-zlicz_przekroczenia(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_wagi)
+plnusd_d$ilosc_przekroczen_garch<-zlicz_przekroczenia(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_garch)
+plnusd_d$ilosc_przekroczen_ewma<-zlicz_przekroczenia(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_ewma)
+```
+
+### Testy względem rozkładu dwumianowego (za mało/za dużo)
+
+Poniższy kod zwróci nam odpowiedź na pytanie, czy ilość przekroczeń jest za duża:
+
+```{r}
+plnusd_d$P_wagi <-1-pbinom(plnusd_d$ilosc_przekroczen_wagi-1,size=500,p=1/100)
+plnusd_d$P_garch <-1-pbinom(plnusd_d$ilosc_przekroczen_garch-1,size=500,p=1/100)
+plnusd_d$P_ewma <-1-pbinom(plnusd_d$ilosc_przekroczen_ewma-1,size=500,p=1/100)
+
+plnusd_d$za_duzo_wagi <-ifelse(plnusd_d$P_wagi>0.05,"nie","tak")
+plnusd_d$za_duzo_garch <-ifelse(plnusd_d$P_garch>0.05,"nie","tak")
+plnusd_d$za_duzo_ewma <-ifelse(plnusd_d$P_ewma>0.05,"nie","tak")
+```
+
+Adekwatnie, czy ilość przekroczeń jest za mała:
+
+```{r}
+plnusd_d$P_wagi_male <-pbinom(plnusd_d$ilosc_przekroczen_wagi,size=500,p=1/100)
+plnusd_d$P_garch_male<-pbinom(plnusd_d$ilosc_przekroczen_garch,size=500,p=1/100)
+plnusd_d$P_ewma_male <-pbinom(plnusd_d$ilosc_przekroczen_ewma,size=500,p=1/100)
+
+plnusd_d$za_malo_wagi <-ifelse(plnusd_d$P_wagi_male<0.05,"tak","nie")
+plnusd_d$za_malo_garch <-ifelse(plnusd_d$P_garch_male<0.05,"tak","nie")
+plnusd_d$za_malo_ewma <-ifelse(plnusd_d$P_ewma_male<0.05,"tak","nie")
+```
+
+Dodaję dodatkową kolumnę, łączącą obie poprzednie:
+
+```{r}
+plnusd_d$wagi_ani_za_duzo_ani_za_malo<-((plnusd_d$za_duzo_wagi=='nie') & (plnusd_d$za_malo_wagi=='nie'))
+plnusd_d$garch_ani_za_duzo_ani_za_malo<-((plnusd_d$za_duzo_garch=='nie') & (plnusd_d$za_malo_garch=='nie'))
+plnusd_d$ewma_ani_za_duzo_ani_za_malo<-((plnusd_d$za_duzo_ewma=='nie') & (plnusd_d$za_malo_ewma=='nie'))
+```
+
+
+
+### Kupiec
+
+Test Kupca wykonany dla 95%-owego przedziału ufności (ilość przekroczeń w przedziale [1,10], https://www.value-at-risk.net/backtesting-coverage-tests/).
+
+W przedziale - 1
+
+Poza przedziałem - 0
+
+```{r}
+plnusd_d$wagi_przekroczenia_miedzy_1_10<-ifelse(plnusd_d$ilosc_przekroczen_wagi>=1 & plnusd_d$ilosc_przekroczen_wagi<=10,1,0)
+plnusd_d$garch_przekroczenia_miedzy_1_10<-ifelse(plnusd_d$ilosc_przekroczen_garch>=1 & plnusd_d$ilosc_przekroczen_garch<=10,1,0)
+plnusd_d$ewma_przekroczenia_miedzy_1_10<-ifelse(plnusd_d$ilosc_przekroczen_ewma>=1 & plnusd_d$ilosc_przekroczen_ewma<=10,1,0)
+```
+
+### Christofferson
+
+Poniższy kod zwraca statystykę testu.
+
+```{r}
+christofferson_stat<-function(wektor_stop_zwrotu,wektor_var){
+  christofferson_array<-c()
+  for(i in 501:(length(wektor_stop_zwrotu))){
+    
+    wektor<-(-wektor_stop_zwrotu[(i-500):(i-1)])
+    var<-wektor_var[i]
+    example_vector<-wektor>var
+    u00<-sum(sapply(1:(length(example_vector)-1), function(x) (ifelse(example_vector[x]==0 & 0==example_vector[x+1],1,0))))
+    u01<-sum(sapply(1:(length(example_vector)-1), function(x) (ifelse(example_vector[x]==0 & 1==example_vector[x+1],1,0))))
+    u10<-sum(sapply(1:(length(example_vector)-1), function(x) (ifelse(example_vector[x]==1 & 0==example_vector[x+1],1,0))))
+    u11<-sum(sapply(1:(length(example_vector)-1), function(x) (ifelse(example_vector[x]==1 & 1==example_vector[x+1],1,0))))
+    pi=(u01+u11)/(u00+u01+u10+u11)
+    pi01=u01/(u00+u01)
+    pi11=u11/(u10+u11)
+    statystyka<- -2*log((1-pi)^(u00+u10)*(pi)^(u01+u11)) + 2*log((1-pi01)^(u00) * (pi01)^(u01) * (1-pi11)^(u10) * pi11^u11)
+    christofferson_array<-c(christofferson_array,statystyka)
+    
+  }
+  return (c(rep(NA,500),christofferson_array))
+}
+
+plnusd_d$chris_stat_wagi<-christofferson_stat(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_wagi)
+plnusd_d$chris_stat_garch<-christofferson_stat(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_garch)
+plnusd_d$chris_stat_ewma<-christofferson_stat(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_ewma)
+
+```
+
+Zwracam odpowiedź wynikającą z przeprowadzonego testu.
+
+```{r}
+plnusd_d$chris_result_wagi<-ifelse(plnusd_d$chris_stat_wagi<qchisq(0.95,1),"przyjmujemy H0","odrzucamy H0")
+plnusd_d$chris_result_garch<-ifelse(plnusd_d$chris_stat_garch<qchisq(0.95,1),"przyjmujemy H0","odrzucamy H0")
+plnusd_d$chris_result_ewma<-ifelse(plnusd_d$chris_stat_ewma<qchisq(0.95,1),"przyjmujemy H0","odrzucamy H0")
+```
+
+### Test Świateł
+
+Na początek wyznaczę przedziały świateł, tj. przedziały oddzielające 95% oraz 99.99% masy prawdopodbieństwa.
+
+```{r echo=FALSE}
+
+as.data.frame(cbind(0:17, sapply(0:17, function(x) pbinom(x,500,0.01)))%>%`colnames<-`(c("excedeences","cumulative_q")))%>%mutate(light = ifelse(cumulative_q<0.95,"green",ifelse(cumulative_q>=0.95 & cumulative_q<0.9999,"yellow","red")))
+    #%>%
+    #kbl(caption = "Traffic lights test")%>%
+    #kable_styling(bootstrap_options = "striped",position="center",full_width = F)
+```
+
+<br>
+
+Dostajemy:
+
+GREEN -> [0,8], YELLOW -> [9,14], RED [15, `inf`]
+
+Poniżej funkcja oznaczająca odpowiednio rekordy:
+
+```{r}
+lights<-function(wektor_stop_zwrotu,wektor_var){
+  v_lights<-character(0)
+  for(i in 501:(length(wektor_stop_zwrotu))){
+    wektor<-(-wektor_stop_zwrotu[(i-500):(i-1)])
+    var<-wektor_var[i]
+    example_vector<-wektor>var
+    if(sum(example_vector)<9){
+      v_lights<-c(v_lights,"green")
+    }
+    else if(sum(example_vector)>=9 & sum(example_vector)<15){
+      v_lights<-c(v_lights,"yellow")
+    }
+    else{
+      v_lights<-c(v_lights,"red")
+    }
+  }
+  return (c(rep(NA,500),v_lights))
+}
+
+plnusd_d$lights_wagi<-lights(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_wagi)
+plnusd_d$lights_garch<-lights(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_garch)
+plnusd_d$lights_ewma<-lights(plnusd_d$logarytmiczne_stopy_zwrotu,plnusd_d$var_ewma)
+```
+
+
+# Wyniki testów wstecznych
+
+Na początek spójrzmy jak wyglądają przekroczenia VaR dla wszystkich 500-dniowych okien:
+
+```{r echo=FALSE}
+df<-copy((plnusd_d))
+```
+
+
+```{r}
+par(mfrow = c(1,3))
+barplot(table(df$ilosc_przekroczen_wagi),main = "WAGI")
+barplot(table(df$ilosc_przekroczen_garch),main="GARCH")
+barplot(table(df$ilosc_przekroczen_ewma),main="EWMA")
+mtext("Histogramy przekroczeń VaR", side = 1, line = -2, outer = TRUE)
+```
+
+Widzimy, że testy wsteczne oparte o przeszłą zmienność wyznaczoną przez garch/ewma zwracają co najmniej zastanawiające wyniki. Rezultaty rzędu >50 przekroczeń VaR wyglądają dość dziwnie, jednak nie nielogiczne ze względu na występującą dużą zmianę zmienności w czasie (szczególnie, że mamy bardzo duży horyzont czasowy, tj. 4000 VaR-ów), przez co skalowanie 'o zmienność' mogło zwracać dość niepraktyczne liczby. 
+
+Już na podstawie tego jednego wykresu można przewidzieć narrację kolejnych testów, szczególnie, że histogram metody historycznej z wagami wygląda naprawde zachęcająco. Warto jednak pamiętać, że są to aż, ale również tylko, testy wsteczne, sam wskaźnik VaR powinien spełniać swoją rolę na dzień wyznaczony.
+
+Poniżej postaram się pokazać jak zachowują się przekroczenia, względem zmieniających się stóp zwrotu (tutaj dla metody garch'owej):
+
+
+```{r message=FALSE, warning=FALSE,echo=FALSE}
+o1<-ggplot(plnusd_d,aes(Data,var_garch))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu),color='black')+
+  labs(title="",x="",y="",color="")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  theme_minimal()
+
+o2<-ggplot(plnusd_d,aes(Data,ilosc_przekroczen_garch))+
+  geom_line(color="darkred")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(x="")+
+  theme_minimal()
+
+grid.arrange(o1,o2,heights = c(2, 1))
+```
+
+Widzimy, że przekroczenia są największe w momentach gdy zmienność na przestrzeni okna 'wygasała'. Najlepiej widać to oczywiście w latach 2014 - 2015.
+
+## Rozkład dwumianowy 
+
+Czy ilość przekroczeń jest za duża względem rozkładu dwumianowego?
+
+```{r echo=FALSE}
+
+# Łączymy wyniki w ramkę danych
+results <- rbind(
+  table(df$za_duzo_wagi),
+  table(df$za_duzo_garch),
+  table(df$za_duzo_ewma)
+)
+
+# Opcjonalnie: nadaj nazwy wierszom dla identyfikacji
+rownames(results) <- c("wagi", "garch", "ewma")
+
+# Wyświetlenie wyników
+print(results)
+```
+
+Czy ilość przekroczeń jest za mała względem rozkładu dwumianowego?
+
+```{r echo=FALSE}
+
+# Łączymy wyniki w ramkę danych
+results2 <- rbind(
+  table(df$za_malo_wagi),
+  table(df$za_malo_garch),
+  table(df$za_malo_ewma)
+)
+
+# Opcjonalnie: nadaj nazwy wierszom dla identyfikacji
+rownames(results2) <- c("wagi", "garch", "ewma")
+
+# Wyświetlenie wyników
+print(results2)
+```
+Ani za mała, ani za duża? (ilość rekordów spełniających poprzednie dwa podtesty)
+
+WAGI:
+
+```{r echo=FALSE}
+(sum(df$wagi_ani_za_duzo_ani_za_malo,na.rm = TRUE))
+```
+GARCH:
+
+```{r echo=FALSE}
+(sum(df$garch_ani_za_duzo_ani_za_malo,na.rm = TRUE))
+```
+EWMA:
+
+```{r echo=FALSE}
+(sum(df$ewma_ani_za_duzo_ani_za_malo,na.rm = TRUE))
+```
+
+Metoda z wagami bije na głowę dwie pozostałe.
+
+## Test Christoffersona
+
+Test odpowiada nam na pytanie czy przekroczenia VaR nie są zależne w czasie (tj. czy jeśli się zdarzają, to czy tuż po sobie, czy są one raczej rozłożone w czasie).
+
+```{r echo=FALSE}
+rbind(
+  table(df$chris_result_wagi),
+  table(df$chris_result_garch),
+  table(df$chris_result_ewma)
+)%>%`row.names<-`(c("wagi","garch","ewma"))
+```
+
+Tutaj wszystkie metody zwracają raczej podobne wyniki, z lekkim naciskiem na metodę ważoną. Ciężko jednak sensownie zinterpretować ten wskaźnik przy takich ilościach wyjątków. Warto mieć oczywiście z tyłu głowy, że we wszystkich testach wyniki mogą się w pewien sposób duplikować, co łatwo przedstawić na teście Christoffersena, tj. jeśli mieliśmy w historii kilka dni z rzędu, w których mieliśmy bardzo duże straty, to te kilka dni może się znajdować nawet w 200-300 oknach. Oczywiście VaR z kolejnymi oknami również się zmienia, jednak jego niewielka zmiana może spowodować podobne rezultaty.
+
+## Test Kupca
+
+Tutaj (sugerując się podręcznikiem Pana Holtona) należy najzwyczajniej sprawdzić, czy ilość przekroczeń zawiera się w przedziale [1,10] (przy poziomie istotności 5% oraz n=500) 
+
+```{r echo=FALSE}
+rbind(
+  table(df$wagi_przekroczenia_miedzy_1_10),
+  table(df$garch_przekroczenia_miedzy_1_10),
+  table(df$ewma_przekroczenia_miedzy_1_10)
+)%>%`row.names<-`(c("wagi","garch","ewma"))%>%`colnames<-`(c("poza przedziałem","w dozwolonym przedziale"))
+```
+
+Widząc pierwsze histogramy wynik w żaden sposób nas nie zaskakuje. 
+
+## Test Świateł
+
+Test świateł wydaje się być jedynie wisieńką na torcie na korzyść metody z wagami.
+
+```{r echo=FALSE}
+df$lights_wagi<-factor(df$lights_wagi,levels=c("green","red","yellow"))
+rbind(
+  table(df$lights_wagi),
+  table(df$lights_garch),
+  table(df$lights_ewma)
+)%>%`row.names<-`(c("wagi", "garch", "ewma")) 
+```
+
+
+  
+  
+# Podsumowanie
+
+Na koniec najzwyczajniej w świecie sprawdzę jak wyznaczony VaR poradził sobie ze stopą zwrotu na wyznaczony dzień.
+
+Poniżej przedstawię ilość dni, w których ujemna stopa zwrotu przerosła VaR.
+
+```{r echo=FALSE}
+print("WAGI:")
+(nrow(drop_na(df))-1-sum(-drop_na(df)$logarytmiczne_stopy_zwrotu<drop_na(df)$var_wagi))
+```
+
+```{r echo=FALSE}
+print("GARCH:")
+(nrow(drop_na(df))-1-sum(-drop_na(df)$logarytmiczne_stopy_zwrotu<drop_na(df)$var_garch))
+```
+
+```{r echo=FALSE}
+print("EWMA:")
+(nrow(drop_na(df))-1-sum(-drop_na(df)$logarytmiczne_stopy_zwrotu<drop_na(df)$var_ewma))
+```
+
+Widzimy, że w ostatecznym rozrachunku realne przekroczenia VaR wśród wszystkich metod kręcą się wokół 40 ( (+/-) około 1% z nieco ponad 4000 rekordów)
+
+```{r message=TRUE, warning=FALSE, echo=FALSE}
+ggplot(df,aes(Data,var_wagi))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  geom_point(data = df[df$var_wagi < -df$logarytmiczne_stopy_zwrotu, ],
+             aes(Data, -logarytmiczne_stopy_zwrotu), color = "red")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="historyczna ważona",x="",y="")+
+  theme_minimal()
+```
+```{r message=TRUE, warning=FALSE, echo=FALSE}
+ggplot(df,aes(Data,var_garch))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  geom_point(data = df[df$var_garch < -df$logarytmiczne_stopy_zwrotu, ],
+             aes(Data, -logarytmiczne_stopy_zwrotu), color = "red")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="garch_scenario",x="",y="")+
+  theme_minimal()
+```
+
+```{r message=TRUE, warning=FALSE, echo=FALSE}
+ggplot(df,aes(Data,var_ewma))+
+  geom_line(color="blue")+
+  geom_line(aes(Data,-logarytmiczne_stopy_zwrotu))+
+  geom_point(data = df[df$var_ewma < -df$logarytmiczne_stopy_zwrotu, ],
+             aes(Data, -logarytmiczne_stopy_zwrotu), color = "red")+
+  scale_x_date(breaks = seq(as.Date("2008-01-01"), as.Date("2024-01-01"), by = "2 year"),
+               date_labels = "%Y") +
+  labs(title="ewma_scenario",x="",y="")+
+  theme_minimal()
+```
+
+Względem poprzednich rozważań i testów, obliczenia powyżej pokazały, że nie jest wcale tak źle (jeśli chodzi o same realne przekroczenia VaR-u, rozmiar przekroczenia VaR bądź nawet ES jest już tematem na inne rozważania).
+
+Podsumowując, metoda z wagami pokazała swój potencjał względem testów wstecznych, szczególnie na tle dwóch metod postawionych na przeciwko. 
+Metody garch/ewma są jednak bardzo podatne na testy wsteczne, ze względu na wspomnianą wcześniej zmianę zmienności, a w teście wartości rzeczywistych znacznie nie odstają, co nie skreśla ich w praktycznym zastosowaniu.
+
